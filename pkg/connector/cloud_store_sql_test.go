@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -22,36 +23,8 @@ const (
 	testStoreLoginB = networkid.UserLoginID("login-b")
 )
 
-func newTestCloudStore(t *testing.T, db *dbutil.Database, loginID networkid.UserLoginID) *cloudBackfillStore {
-	t.Helper()
-	store := newCloudBackfillStore(db, loginID)
-	if err := store.ensureSchema(context.Background()); err != nil {
-		t.Fatalf("ensureSchema: %v", err)
-	}
-	return store
-}
-
-// TestStoreEnsureSchemaIsIdempotent runs every store's migrations twice; the
-// second pass must not try to re-add columns that already exist.
-func TestStoreEnsureSchemaIsIdempotent(t *testing.T) {
-	forEachTestDB(t, func(t *testing.T, db *dbutil.Database) {
-		ctx := context.Background()
-		backfill := newCloudBackfillStore(db, testStoreLoginA)
-		profiles := newSharedProfileStore(db, testStoreLoginA)
-		pending := newPendingAttachmentStore(db, testStoreLoginA)
-		for pass := 1; pass <= 2; pass++ {
-			if err := backfill.ensureSchema(ctx); err != nil {
-				t.Fatalf("cloudBackfillStore.ensureSchema pass %d: %v", pass, err)
-			}
-			if err := profiles.ensureSchema(ctx); err != nil {
-				t.Fatalf("sharedProfileStore.ensureSchema pass %d: %v", pass, err)
-			}
-			if err := pending.ensureSchema(ctx); err != nil {
-				t.Fatalf("pendingAttachmentStore.ensureSchema pass %d: %v", pass, err)
-			}
-		}
-	})
-}
+// These tests get their tables from the connector's versioned migrations
+// (forEachUpgradedTestDB); upgrades_test.go covers the migrations themselves.
 
 func TestStoreSQLPlaceholders(t *testing.T) {
 	forEachTestDB(t, func(t *testing.T, db *dbutil.Database) {
@@ -70,9 +43,9 @@ func TestStoreSQLPlaceholders(t *testing.T) {
 // ON CONFLICT update path, including the sticky-deleted and max-date_read
 // rules, and checks that rows stay scoped to their login.
 func TestStoreUpsertMessageBatch(t *testing.T) {
-	forEachTestDB(t, func(t *testing.T, db *dbutil.Database) {
+	forEachUpgradedTestDB(t, func(t *testing.T, db *dbutil.Database) {
 		ctx := context.Background()
-		store := newTestCloudStore(t, db, testStoreLoginA)
+		store := newCloudBackfillStore(db, testStoreLoginA)
 		other := newCloudBackfillStore(db, testStoreLoginB)
 		tapback := uint32(2000)
 
@@ -138,9 +111,9 @@ func TestStoreUpsertMessageBatch(t *testing.T) {
 // TestStoreUpsertChatBatch covers the raw-transaction chat upsert and the
 // tombstone insert, both of which used literal "?" placeholders.
 func TestStoreUpsertChatBatch(t *testing.T) {
-	forEachTestDB(t, func(t *testing.T, db *dbutil.Database) {
+	forEachUpgradedTestDB(t, func(t *testing.T, db *dbutil.Database) {
 		ctx := context.Background()
-		store := newTestCloudStore(t, db, testStoreLoginA)
+		store := newCloudBackfillStore(db, testStoreLoginA)
 
 		chats := []cloudChatUpsertRow{
 			{CloudChatID: "chat1", RecordName: "cr1", PortalID: "tel:+1555", Service: "iMessage", DisplayName: nil, GroupPhotoGuid: nil, ParticipantsJSON: `["tel:+1555"]`, UpdatedTS: 100},
@@ -187,9 +160,9 @@ func TestStoreUpsertChatBatch(t *testing.T) {
 // rows tied on timestamp_ms (and created_ts, since one batch stamps them all
 // identically) are broken by guid DESC, deterministically on both dialects.
 func TestStoreGetConversationReadByMe(t *testing.T) {
-	forEachTestDB(t, func(t *testing.T, db *dbutil.Database) {
+	forEachUpgradedTestDB(t, func(t *testing.T, db *dbutil.Database) {
 		ctx := context.Background()
-		store := newTestCloudStore(t, db, testStoreLoginA)
+		store := newCloudBackfillStore(db, testStoreLoginA)
 		tapback := uint32(2000)
 
 		if err := store.upsertMessageBatch(ctx, []cloudMessageRow{
@@ -242,9 +215,9 @@ func TestStoreGetConversationReadByMe(t *testing.T) {
 // error. Its purpose is to catch dialect-specific syntax, not to re-verify
 // each method's semantics.
 func TestStoreQueriesRunOnDialect(t *testing.T) {
-	forEachTestDB(t, func(t *testing.T, db *dbutil.Database) {
+	forEachUpgradedTestDB(t, func(t *testing.T, db *dbutil.Database) {
 		ctx := context.Background()
-		store := newTestCloudStore(t, db, testStoreLoginA)
+		store := newCloudBackfillStore(db, testStoreLoginA)
 		must := func(name string, err error) {
 			t.Helper()
 			if err != nil {
@@ -437,12 +410,9 @@ func TestStoreQueriesRunOnDialect(t *testing.T) {
 }
 
 func TestStoreSharedProfilesAndPendingAttachments(t *testing.T) {
-	forEachTestDB(t, func(t *testing.T, db *dbutil.Database) {
+	forEachUpgradedTestDB(t, func(t *testing.T, db *dbutil.Database) {
 		ctx := context.Background()
 		profiles := newSharedProfileStore(db, testStoreLoginA)
-		if err := profiles.ensureSchema(ctx); err != nil {
-			t.Fatalf("sharedProfileStore.ensureSchema: %v", err)
-		}
 		row := &sharedProfileRow{Identifier: "tel:+1555", DisplayName: "A", RecordKey: "rk", DecryptionKey: []byte{0, 0xff}, Avatar: []byte{1, 2}, HasPoster: true, UpdatedTS: 1}
 		if err := profiles.save(ctx, row); err != nil {
 			t.Fatalf("save: %v", err)
@@ -460,9 +430,6 @@ func TestStoreSharedProfilesAndPendingAttachments(t *testing.T) {
 		}
 
 		pending := newPendingAttachmentStore(db, testStoreLoginA)
-		if err := pending.ensureSchema(ctx); err != nil {
-			t.Fatalf("pendingAttachmentStore.ensureSchema: %v", err)
-		}
 		now := time.Now().Truncate(time.Millisecond)
 		p := &pendingAttachmentRow{MessageGUID: "m1", AttIndex: 0, AttID: "m1", PortalID: "p1", CreatedAt: now, NextAttemptAt: now}
 		if err := pending.Insert(ctx, p); err != nil {
@@ -489,6 +456,100 @@ func TestStoreSharedProfilesAndPendingAttachments(t *testing.T) {
 		}
 		if one, err := pending.GetOne(ctx, "m1", 0); err != nil || one != nil {
 			t.Errorf("GetOne after delete = %+v, %v", one, err)
+		}
+	})
+}
+
+func countLoginRows(t *testing.T, db *dbutil.Database, table string, loginID networkid.UserLoginID) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRow(context.Background(),
+		fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE login_id=$1`, table), loginID,
+	).Scan(&n); err != nil {
+		t.Fatalf("count %s rows: %v", table, err)
+	}
+	return n
+}
+
+// TestStoreDeleteAllForLogin fills every login-keyed connector table for two
+// logins, deletes one login's rows through each store's deleteAllForLogin,
+// and checks that only that login's rows are gone.
+func TestStoreDeleteAllForLogin(t *testing.T) {
+	forEachTestDB(t, func(t *testing.T, db *dbutil.Database) {
+		ctx := context.Background()
+		must := func(what string, err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatalf("%s: %v", what, err)
+			}
+		}
+
+		// Before any schema exists (store never used on this bridge) the
+		// delete is a no-op, not an error.
+		must("cloud deleteAllForLogin on empty DB", newCloudBackfillStore(db, testStoreLoginA).deleteAllForLogin(ctx))
+		must("pending deleteAllForLogin on empty DB", newPendingAttachmentStore(db, testStoreLoginA).deleteAllForLogin(ctx))
+		must("profiles deleteAllForLogin on empty DB", newSharedProfileStore(db, testStoreLoginA).deleteAllForLogin(ctx))
+
+		upgradeTestDB(t, db)
+		now := time.Now().Truncate(time.Millisecond)
+		type stores struct {
+			cloud    *cloudBackfillStore
+			pending  *pendingAttachmentStore
+			profiles *sharedProfileStore
+		}
+		fill := func(loginID networkid.UserLoginID) stores {
+			s := stores{
+				cloud:    newCloudBackfillStore(db, loginID),
+				pending:  newPendingAttachmentStore(db, loginID),
+				profiles: newSharedProfileStore(db, loginID),
+			}
+
+			must("setSyncVersion", s.cloud.setSyncVersion(ctx, 1))
+			must("upsertChatBatch", s.cloud.upsertChatBatch(ctx, []cloudChatUpsertRow{
+				{CloudChatID: "chat1", RecordName: "cr1", PortalID: "tel:+1555", Service: "iMessage", ParticipantsJSON: `["tel:+1555"]`, UpdatedTS: 100},
+			}))
+			must("upsertMessageBatch", s.cloud.upsertMessageBatch(ctx, []cloudMessageRow{
+				{GUID: "m1", RecordName: "r1", CloudChatID: "chat1", PortalID: "tel:+1555", TimestampMS: 1000, Sender: "tel:+1555", Text: "hi", Service: "iMessage", HasBody: true},
+			}))
+			must("saveGroupPhoto", s.cloud.saveGroupPhoto(ctx, "gid:g1", 1, []byte{1}))
+			must("setRestoreOverride", s.cloud.setRestoreOverride(ctx, "tel:+1555"))
+			s.cloud.saveAttachmentCacheEntry(ctx, "att1", []byte(`{}`))
+			must("pending Insert", s.pending.Insert(ctx, &pendingAttachmentRow{MessageGUID: "m1", AttID: "m1", PortalID: "tel:+1555", CreatedAt: now, NextAttemptAt: now}))
+			must("profiles save", s.profiles.save(ctx, &sharedProfileRow{Identifier: "tel:+1555", RecordKey: "rk", DecryptionKey: []byte{1}, UpdatedTS: 1}))
+			return s
+		}
+		a := fill(testStoreLoginA)
+		fill(testStoreLoginB)
+
+		// Spelled out (not cloudBackfillLoginTables) so dropping a table from
+		// the store's list fails here.
+		tables := []string{
+			"cloud_sync_state", "cloud_chat", "cloud_message", "group_photo_cache",
+			"restore_override", "cloud_attachment_cache",
+			"pending_attachment_retry", "shared_profiles",
+		}
+		before := make(map[string]int)
+		for _, table := range tables {
+			if n := countLoginRows(t, db, table, testStoreLoginA); n == 0 {
+				t.Fatalf("setup: no %s rows for login A", table)
+			}
+			before[table] = countLoginRows(t, db, table, testStoreLoginB)
+			if before[table] == 0 {
+				t.Fatalf("setup: no %s rows for login B", table)
+			}
+		}
+
+		must("cloud deleteAllForLogin", a.cloud.deleteAllForLogin(ctx))
+		must("pending deleteAllForLogin", a.pending.deleteAllForLogin(ctx))
+		must("profiles deleteAllForLogin", a.profiles.deleteAllForLogin(ctx))
+
+		for _, table := range tables {
+			if n := countLoginRows(t, db, table, testStoreLoginA); n != 0 {
+				t.Errorf("%s: %d rows left for deleted login A", table, n)
+			}
+			if n := countLoginRows(t, db, table, testStoreLoginB); n != before[table] {
+				t.Errorf("%s: login B has %d rows, want %d", table, n, before[table])
+			}
 		}
 	})
 }

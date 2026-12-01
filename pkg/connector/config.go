@@ -1,5 +1,6 @@
 // mautrix-imessage - A Matrix-iMessage puppeting bridge.
 // Copyright (C) 2024 Ludvig Rhodin
+// Copyright (C) 2026 Jason LaGuidice
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as published by
@@ -69,9 +70,13 @@ type IMConfig struct {
 	// and outbound edits still build previews normally. Default true.
 	URLPreviewsInBackfill bool `yaml:"url_previews_in_backfill"`
 
-	// PreferredHandle overrides the outgoing iMessage identity.
+	// PreferredHandle is the global fallback for the outgoing iMessage identity.
 	// Use the full URI format: "tel:+15551234567" or "mailto:user@example.com".
-	// If empty, the handle chosen during login is used.
+	// A login's own choice (login flow or `set-identity`, stored in
+	// UserLoginMetadata.PreferredHandle) takes precedence; this is used only
+	// when that is unset or not registered on the login, and only if it is one
+	// of the login's registered handles. It is never copied into a login's
+	// metadata, so changing it applies on the next connect.
 	PreferredHandle string `yaml:"preferred_handle"`
 
 	// DisableFaceTime suppresses the incoming / missed FaceTime call notices.
@@ -130,42 +135,6 @@ type IMConfig struct {
 	// indicators from iMessage contacts are always forwarded to Matrix.
 	// Default is true.
 	TypingNotifications bool `yaml:"typing_notifications"`
-
-	// CardDAV is an external CardDAV server for contact name resolution.
-	// When configured, this is used instead of iCloud CardDAV contacts.
-	CardDAV CardDAVConfig `yaml:"carddav"`
-}
-
-// CardDAVConfig configures an external CardDAV server for contact name resolution.
-// Supports Google (with app passwords), Nextcloud, Radicale, Fastmail, etc.
-type CardDAVConfig struct {
-	// Email address used for CardDAV auto-discovery (RFC 6764 .well-known/carddav).
-	// Also used as the username if Username is empty.
-	Email string `yaml:"email"`
-
-	// URL is the CardDAV server URL. Leave empty to auto-discover from Email.
-	// Example: https://www.googleapis.com/carddav/v1/principals/you@gmail.com/lists/default/
-	URL string `yaml:"url"`
-
-	// Username for HTTP Basic authentication. Defaults to Email if empty.
-	Username string `yaml:"username"`
-
-	// PasswordEncrypted is the AES-256-GCM encrypted app password (base64).
-	// Set by the install script via the carddav-setup subcommand.
-	PasswordEncrypted string `yaml:"password_encrypted"`
-}
-
-// IsConfigured returns true if the CardDAV config has enough info to connect.
-func (c *CardDAVConfig) IsConfigured() bool {
-	return c.Email != "" && c.PasswordEncrypted != ""
-}
-
-// GetUsername returns the effective username (falls back to Email).
-func (c *CardDAVConfig) GetUsername() string {
-	if c.Username != "" {
-		return c.Username
-	}
-	return c.Email
 }
 
 type umIMConfig IMConfig
@@ -182,6 +151,37 @@ func (c *IMConfig) PostProcess() error {
 	var err error
 	c.displaynameTemplate, err = template.New("displayname").Parse(c.DisplaynameTemplate)
 	return err
+}
+
+// Valid values for StatusKitNotificationStyle.
+const (
+	statusKitStyleTopic  = "topic"
+	statusKitStyleNotice = "notice"
+)
+
+// normalizeStatusKitNotificationStyle lowercases and trims raw and returns the
+// matching style. Anything other than "topic" or "notice" (including an empty
+// value) returns "topic" with ok=false.
+func normalizeStatusKitNotificationStyle(raw string) (style string, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case statusKitStyleTopic:
+		return statusKitStyleTopic, true
+	case statusKitStyleNotice:
+		return statusKitStyleNotice, true
+	default:
+		return statusKitStyleTopic, false
+	}
+}
+
+// invalidStatusKitNotificationStyle reports whether the global
+// statuskit_notification_style is set to something other than "topic" or
+// "notice" (an empty value is unset, not invalid).
+func (c *IMConfig) invalidStatusKitNotificationStyle() bool {
+	if strings.TrimSpace(c.StatusKitNotificationStyle) == "" {
+		return false
+	}
+	_, ok := normalizeStatusKitNotificationStyle(c.StatusKitNotificationStyle)
+	return !ok
 }
 
 type DisplaynameParams struct {
@@ -232,10 +232,6 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Str, "statuskit_notification_style")
 	helper.Copy(up.Bool, "read_receipts")
 	helper.Copy(up.Bool, "typing_notifications")
-	helper.Copy(up.Str, "carddav", "email")
-	helper.Copy(up.Str, "carddav", "url")
-	helper.Copy(up.Str, "carddav", "username")
-	helper.Copy(up.Str, "carddav", "password_encrypted")
 }
 
 func (c *IMConnector) GetConfig() (string, any, up.Upgrader) {

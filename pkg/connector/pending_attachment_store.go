@@ -1,5 +1,6 @@
 // mautrix-imessage - A Matrix-iMessage puppeting bridge.
 // Copyright (C) 2024 Ludvig Rhodin
+// Copyright (C) 2026 Jason LaGuidice
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as published by
@@ -12,7 +13,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"time"
 
 	"go.mau.fi/util/dbutil"
@@ -59,33 +59,10 @@ func newPendingAttachmentStore(db *dbutil.Database, loginID networkid.UserLoginI
 	return &pendingAttachmentStore{db: db, loginID: loginID}
 }
 
-func (s *pendingAttachmentStore) ensureSchema(ctx context.Context) error {
-	if _, err := s.db.Exec(ctx, `CREATE TABLE IF NOT EXISTS pending_attachment_retry (
-		login_id          TEXT    NOT NULL,
-		message_guid      TEXT    NOT NULL,
-		att_index         INTEGER NOT NULL,
-		att_id            TEXT    NOT NULL,
-		portal_id         TEXT    NOT NULL,
-		sender            TEXT    NOT NULL DEFAULT '',
-		timestamp_ms      BIGINT  NOT NULL DEFAULT 0,
-		filename          TEXT    NOT NULL,
-		mime_type         TEXT    NOT NULL,
-		uti_type          TEXT    NOT NULL DEFAULT '',
-		size_bytes        BIGINT  NOT NULL,
-		mmcs_descriptor   TEXT    NOT NULL,
-		created_at        BIGINT  NOT NULL,
-		last_attempt_at   BIGINT  NOT NULL,
-		attempt_count     INTEGER NOT NULL DEFAULT 0,
-		next_attempt_at   BIGINT  NOT NULL,
-		PRIMARY KEY (login_id, message_guid, att_index)
-	)`); err != nil {
-		return fmt.Errorf("failed to create pending_attachment_retry table: %w", err)
-	}
-	if _, err := s.db.Exec(ctx, `CREATE INDEX IF NOT EXISTS pending_attachment_retry_due_idx
-		ON pending_attachment_retry (login_id, next_attempt_at)`); err != nil {
-		return fmt.Errorf("failed to create pending_attachment_retry due idx: %w", err)
-	}
-	return nil
+// deleteAllForLogin removes every pending_attachment_retry row for this
+// store's login. Used on logout.
+func (s *pendingAttachmentStore) deleteAllForLogin(ctx context.Context) error {
+	return deleteLoginRows(ctx, s.db, s.loginID, []string{"pending_attachment_retry"})
 }
 
 // Insert adds a row. On PK conflict (same guid+att_index arriving twice —

@@ -1,5 +1,6 @@
 // mautrix-imessage - A Matrix-iMessage puppeting bridge.
 // Copyright (C) 2024 Ludvig Rhodin
+// Copyright (C) 2026 Jason LaGuidice
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as published by
@@ -92,21 +93,23 @@ var cmdSharedState = &commands.FullHandler{
 	Name: "shared-state",
 	Func: fnSharedState,
 	Help: commands.HelpMeta{
-		Section:     HelpSectionSharedStreams,
+		Section:     commands.HelpSectionAdmin,
 		Description: "Dump raw Shared Streams state (subscriptions, asset metadata) as JSON — debugging only.",
 	},
 	RequiresLogin: true,
+	RequiresAdmin: true,
 }
 
 var cmdSharedAssetsJSON = &commands.FullHandler{
 	Name: "shared-assets-json",
 	Func: fnSharedAssetsJSON,
 	Help: commands.HelpMeta{
-		Section:     HelpSectionSharedStreams,
+		Section:     commands.HelpSectionAdmin,
 		Description: "Export full asset metadata as JSON for specific assets in an album — debugging only.",
 		Args:        "<album-id> <asset-guid...>",
 	},
 	RequiresLogin: true,
+	RequiresAdmin: true,
 }
 
 var cmdSharedDeleteAssets = &commands.FullHandler{
@@ -118,51 +121,6 @@ var cmdSharedDeleteAssets = &commands.FullHandler{
 		Args:        "<album-id> <asset-guid...>",
 	},
 	RequiresLogin: true,
-}
-
-var cmdDeleteRoom = &commands.FullHandler{
-	Name: "delete-room",
-	Func: fnDeleteRoom,
-	Help: commands.HelpMeta{
-		Section:     HelpSectionSharedStreams,
-		Description: "Delete this shared album download room. Run from inside the album room.",
-	},
-	RequiresLogin: true,
-}
-
-func fnDeleteRoom(ce *commands.Event) {
-	login := ce.User.GetDefaultLogin()
-	if login == nil {
-		ce.Reply("No active login found.")
-		return
-	}
-	client, ok := login.Client.(*IMClient)
-	if !ok || client == nil {
-		ce.Reply("Bridge client not available.")
-		return
-	}
-
-	client.sharedAlbumRoomsMu.Lock()
-	var foundAlbum string
-	for albumGUID, roomID := range client.sharedAlbumRooms {
-		if roomID == ce.RoomID {
-			foundAlbum = albumGUID
-			break
-		}
-	}
-	if foundAlbum == "" {
-		client.sharedAlbumRoomsMu.Unlock()
-		ce.Reply("This is not a shared album download room.")
-		return
-	}
-	delete(client.sharedAlbumRooms, foundAlbum)
-	client.sharedAlbumRoomsMu.Unlock()
-
-	err := client.Main.Bridge.Bot.DeleteRoom(ce.Ctx, ce.RoomID, false)
-	if err != nil {
-		ce.Reply("Failed to delete room: %v", err)
-		return
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -262,7 +220,7 @@ func albumProvenance(a rustpushgo.SharedAlbumInfo) string {
 // ---------------------------------------------------------------------------
 
 func fnSharedAlbums(ce *commands.Event) {
-	login := ce.User.GetDefaultLogin()
+	login := commandLogin(ce)
 	if login == nil {
 		ce.Reply("No active login found.")
 		return
@@ -521,12 +479,19 @@ func parseAssetSelection(input string, total int) ([]int, error) {
 // Dedicated album room
 // ---------------------------------------------------------------------------
 
+// getOrCreateAlbumRoom returns the dedicated room for albumGUID, creating it
+// if there is none yet or the user is no longer in the cached one. The
+// album→room mapping lives only in memory (sharedAlbumRooms).
 func (c *IMClient) getOrCreateAlbumRoom(ctx context.Context, albumGUID, albumName string) (id.RoomID, error) {
 	c.sharedAlbumRoomsMu.Lock()
 	defer c.sharedAlbumRoomsMu.Unlock()
 
 	if roomID, ok := c.sharedAlbumRooms[albumGUID]; ok {
-		return roomID, nil
+		if c.albumRoomStillUsable(ctx, albumGUID, roomID) {
+			return roomID, nil
+		}
+		delete(c.sharedAlbumRooms, albumGUID)
+		c.abandonAlbumRoom(roomID)
 	}
 
 	displayName := albumName
@@ -550,6 +515,56 @@ func (c *IMClient) getOrCreateAlbumRoom(ctx context.Context, albumGUID, albumNam
 	return roomID, nil
 }
 
+// albumRoomStillUsable reports whether the user is still in a cached album
+// room. Album rooms are not portals, so bridgev2 never tells the connector
+// when the user leaves one; the bridge's Matrix state store does know: the
+// bot creates and stays in the room, so the appservice receives the user's
+// membership events and records them (CreateRoom also records the initial
+// invite/join).
+func (c *IMClient) albumRoomStillUsable(ctx context.Context, albumGUID string, roomID id.RoomID) bool {
+	member, err := c.Main.Bridge.Matrix.GetMemberInfo(ctx, roomID, c.UserLogin.User.MXID)
+	reuse := shouldReuseAlbumRoom(member, err)
+	if !reuse || err != nil {
+		c.UserLogin.Log.Info().Err(err).
+			Str("album", albumGUID).
+			Stringer("room_id", roomID).
+			Bool("reuse", reuse).
+			Msg("Checked user membership in cached shared album room")
+	}
+	return reuse
+}
+
+// shouldReuseAlbumRoom decides from the user's membership in a cached album
+// room (as returned by MatrixConnector.GetMemberInfo) whether to keep using
+// it. A pending invite still counts: the user may not have accepted it yet.
+// A failed lookup keeps the room rather than piling up duplicates over a
+// transient error; an unknown member (nil) is treated as gone.
+func shouldReuseAlbumRoom(member *event.MemberEventContent, err error) bool {
+	if err != nil {
+		return true
+	}
+	if member == nil {
+		return false
+	}
+	return member.Membership == event.MembershipJoin || member.Membership == event.MembershipInvite
+}
+
+// abandonAlbumRoom has the bot leave an album room the user has left, in the
+// background. puppetsOnly keeps real users from being kicked; on servers
+// with room yeeting the now-empty room is deleted outright.
+func (c *IMClient) abandonAlbumRoom(roomID id.RoomID) {
+	logger := c.UserLogin.Log.With().Stringer("room_id", roomID).Logger()
+	go func() {
+		ctx, cancel := context.WithTimeout(logger.WithContext(context.Background()), 2*time.Minute)
+		defer cancel()
+		if err := c.Main.Bridge.Bot.DeleteRoom(ctx, roomID, true); err != nil {
+			logger.Warn().Err(err).Msg("Failed to clean up abandoned shared album room")
+		} else {
+			logger.Debug().Msg("Cleaned up abandoned shared album room")
+		}
+	}()
+}
+
 // ---------------------------------------------------------------------------
 // Background download loop
 // ---------------------------------------------------------------------------
@@ -563,7 +578,7 @@ func (c *IMClient) downloadSharedAlbumAssets(ctx context.Context, ss *rustpushgo
 
 	// Send a welcome/help notice into the album room.
 	welcome := format.RenderMarkdown(fmt.Sprintf(
-		"Downloading %d asset(s) from **%s**.\n\nWhen you're done, send `!im delete-room` here to delete this room.",
+		"Downloading %d asset(s) from **%s**.",
 		len(assetGUIDs), albumName), true, false)
 	welcome.MsgType = event.MsgNotice
 	_, _ = intent.SendMessage(ctx, roomID, event.EventMessage, &event.Content{Parsed: welcome}, nil)
@@ -995,7 +1010,7 @@ func (c *IMClient) recordSharedStreamAssets(albumID string, assets []string) boo
 // ---------------------------------------------------------------------------
 
 func sharedStreamsClientFromEvent(ce *commands.Event) (*rustpushgo.WrappedSharedStreamsClient, bool) {
-	login := ce.User.GetDefaultLogin()
+	login := commandLogin(ce)
 	if login == nil {
 		ce.Reply("No active login found.")
 		return nil, false

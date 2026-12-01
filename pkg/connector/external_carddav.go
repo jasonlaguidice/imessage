@@ -1,5 +1,6 @@
 // mautrix-imessage - A Matrix-iMessage puppeting bridge.
 // Copyright (C) 2024 Ludvig Rhodin
+// Copyright (C) 2026 Jason LaGuidice
 //
 // External CardDAV contact source for non-iCloud servers (Google, Nextcloud,
 // Radicale, Fastmail, etc.). Uses HTTP Basic auth and standard CardDAV
@@ -35,22 +36,51 @@ type externalCardDAVClient struct {
 	byEmail  map[string]*imessage.Contact
 	contacts []*imessage.Contact
 	lastSync time.Time
+
+	// deadPhotoURLs is the owning IMClient's per-user skip set of
+	// permanently-failing contact photo URLs.
+	deadPhotoURLs *deadPhotoURLCache
+}
+
+// CardDAVConfig is one login's resolved external CardDAV settings, built from
+// UserLoginMetadata by IMClient.externalCardDAVConfig. Supports Google (with
+// app passwords), Nextcloud, Radicale, Fastmail, etc.
+type CardDAVConfig struct {
+	// Email address used for CardDAV auto-discovery (RFC 6764 .well-known/carddav).
+	// Also used as the username if Username is empty.
+	Email string
+
+	// URL is the CardDAV server URL. Empty means auto-discover from Email.
+	URL string
+
+	// Username for HTTP Basic authentication. Defaults to Email if empty.
+	Username string
+
+	// Password for HTTP Basic authentication (usually an app password).
+	Password string
+}
+
+// IsConfigured returns true if the CardDAV config has enough info to connect.
+func (c *CardDAVConfig) IsConfigured() bool {
+	return c.Email != "" && c.Password != ""
+}
+
+// GetUsername returns the effective username (falls back to Email).
+func (c *CardDAVConfig) GetUsername() string {
+	if c.Username != "" {
+		return c.Username
+	}
+	return c.Email
 }
 
 // newExternalCardDAVClient creates an external CardDAV client.
 // Performs auto-discovery if url is empty. Returns nil if configuration is insufficient.
-func newExternalCardDAVClient(cfg CardDAVConfig, log zerolog.Logger) *externalCardDAVClient {
+func newExternalCardDAVClient(cfg CardDAVConfig, deadPhotoURLs *deadPhotoURLCache, log zerolog.Logger) *externalCardDAVClient {
 	if !cfg.IsConfigured() {
 		return nil
 	}
 
-	// Decrypt password
-	password, err := DecryptCardDAVPassword(cfg.PasswordEncrypted)
-	if err != nil {
-		log.Warn().Err(err).Msg("Failed to decrypt CardDAV password")
-		return nil
-	}
-
+	password := cfg.Password
 	username := cfg.GetUsername()
 	url := cfg.URL
 
@@ -72,8 +102,9 @@ func newExternalCardDAVClient(cfg CardDAVConfig, log zerolog.Logger) *externalCa
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
-		byPhone: make(map[string]*imessage.Contact),
-		byEmail: make(map[string]*imessage.Contact),
+		byPhone:       make(map[string]*imessage.Contact),
+		byEmail:       make(map[string]*imessage.Contact),
+		deadPhotoURLs: deadPhotoURLs,
 	}
 }
 
@@ -137,7 +168,7 @@ func (c *externalCardDAVClient) SyncContacts(log zerolog.Logger) error {
 	}
 
 	// Step 4.5: Download any photo URLs (e.g. Google uses URL-based PHOTO fields)
-	downloadContactPhotos(allContacts, log)
+	downloadContactPhotos(allContacts, c.deadPhotoURLs, log)
 
 	// Step 5: Build lookup caches
 	c.mu.Lock()

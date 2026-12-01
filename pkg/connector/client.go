@@ -1,5 +1,6 @@
 // mautrix-imessage - A Matrix-iMessage puppeting bridge.
 // Copyright (C) 2024 Ludvig Rhodin
+// Copyright (C) 2026 Jason LaGuidice
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as published by
@@ -25,6 +26,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -154,26 +156,30 @@ func (c *IMClient) heicConversion() bool {
 	return c.Main.Config.HEICConversion
 }
 
+// useCloudKitBackfill reports whether CloudKit backfill is on for this login:
+// the global switch must be on, and the per-user override can only turn it
+// off (see effectiveCloudKitBackfill).
 func (c *IMClient) useCloudKitBackfill() bool {
-	if !c.Main.Config.UseCloudKitBackfill() {
-		return false
+	var override *bool
+	if meta, ok := c.UserLogin.Metadata.(*UserLoginMetadata); ok {
+		override = meta.CloudKitBackfill
 	}
-	if meta, ok := c.UserLogin.Metadata.(*UserLoginMetadata); ok && meta.CloudKitBackfill != nil {
-		return *meta.CloudKitBackfill
-	}
-	return true
+	return effectiveCloudKitBackfill(c.Main.Config.UseCloudKitBackfill(), override)
 }
 
+// externalCardDAVConfig returns this login's external CardDAV settings. There
+// is no global fallback: each user configures their own server during login
+// or with `set-carddav`. The zero value means "not configured".
 func (c *IMClient) externalCardDAVConfig() CardDAVConfig {
-	if meta, ok := c.UserLogin.Metadata.(*UserLoginMetadata); ok && meta.CardDAVEmail != "" && meta.CardDAVPasswordEncrypted != "" {
+	if meta, ok := c.UserLogin.Metadata.(*UserLoginMetadata); ok {
 		return CardDAVConfig{
-			Email:             meta.CardDAVEmail,
-			URL:               meta.CardDAVURL,
-			Username:          meta.CardDAVUsername,
-			PasswordEncrypted: meta.CardDAVPasswordEncrypted,
+			Email:    meta.CardDAVEmail,
+			URL:      meta.CardDAVURL,
+			Username: meta.CardDAVUsername,
+			Password: meta.CardDAVPassword,
 		}
 	}
-	return c.Main.Config.CardDAV
+	return CardDAVConfig{}
 }
 
 // disableFaceTime reports whether this login suppresses FaceTime call
@@ -199,17 +205,16 @@ func (c *IMClient) statusKitNotifications() bool {
 	return c.Main.Config.StatusKitNotifications
 }
 
-// statusKitNotificationStyle returns "topic" or "notice", defaulting to
-// "topic" when the per-user override and global config are both unset or
-// hold an unrecognized value.
+// statusKitNotificationStyle returns "topic" or "notice". A non-empty
+// per-user override wins over the global config; either value is matched
+// case-insensitively after trimming whitespace, and anything other than
+// "topic" or "notice" (or both being unset) yields "topic".
 func (c *IMClient) statusKitNotificationStyle() string {
-	if meta, ok := c.UserLogin.Metadata.(*UserLoginMetadata); ok && meta.StatusKitNotificationStyle != nil && *meta.StatusKitNotificationStyle != "" {
-		return *meta.StatusKitNotificationStyle
+	if meta, ok := c.UserLogin.Metadata.(*UserLoginMetadata); ok && meta.StatusKitNotificationStyle != nil && strings.TrimSpace(*meta.StatusKitNotificationStyle) != "" {
+		style, _ := normalizeStatusKitNotificationStyle(*meta.StatusKitNotificationStyle)
+		return style
 	}
-	style := c.Main.Config.StatusKitNotificationStyle
-	if style != "topic" && style != "notice" {
-		return "topic"
-	}
+	style, _ := normalizeStatusKitNotificationStyle(c.Main.Config.StatusKitNotificationStyle)
 	return style
 }
 
@@ -230,13 +235,18 @@ type IMClient struct {
 	UserLogin *bridgev2.UserLogin
 
 	// Rustpush (primary — real-time send/receive)
-	client     *rustpushgo.Client
-	config     *rustpushgo.WrappedOsConfig
-	users      *rustpushgo.WrappedIdsUsers
-	identity   *rustpushgo.WrappedIdsngmIdentity
+	client   *rustpushgo.Client
+	config   *rustpushgo.WrappedOsConfig
+	users    *rustpushgo.WrappedIdsUsers
+	identity *rustpushgo.WrappedIdsngmIdentity
+	// connection is opened by Connect (openConnection), or handed over by the
+	// login flow; nil until then.
 	connection *rustpushgo.WrappedApsConnection
-	handle     string   // Primary iMessage handle used for sending (e.g., tel:+1234567890)
-	allHandles []string // All registered handles (for IsThisUser checks)
+	// predecessor is the client this one replaced when LoadUserLogin rebuilt
+	// an already-loaded login; Connect disconnects it (disconnectPredecessor).
+	predecessor *IMClient
+	handle      string   // Primary iMessage handle used for sending (e.g., tel:+1234567890)
+	allHandles  []string // All registered handles (for IsThisUser checks)
 	// identityMu guards handle and allHandles together — they're always read
 	// and written as a pair. Use getHandle/getAllHandles/setIdentity rather
 	// than accessing the fields directly.
@@ -247,6 +257,12 @@ type IMClient struct {
 
 	// Contact source for name resolution (iCloud or external CardDAV)
 	contacts contactSource
+
+	// deadContactPhotos is this user's skip set of contact photo URLs that
+	// failed permanently. It lives on the client rather than on the contact
+	// source so it survives the source being rebuilt on reconnect, and is
+	// per user so one user's dead photo host never affects another user.
+	deadContactPhotos deadPhotoURLCache
 
 	// sharedProfiles is the in-memory cache of shared iMessage profile records
 	// (Name & Photo Sharing) received via ShareProfile / UpdateProfile
@@ -1083,12 +1099,43 @@ func safeRestoreTokenProvider(
 	return rustpushgo.RestoreTokenProvider(config, conn, username, hashedPwHex, pet, spdBase64, blob)
 }
 
+// choosePreferredHandle picks the outgoing handle for a login. Precedence:
+// the per-user metadata choice, then the global config fallback, then the
+// first registered handle. A candidate is used only if it is one of the
+// login's registered handles. Returns "" when there are no handles.
+func choosePreferredHandle(metaPref, cfgPref string, handles []string) string {
+	if len(handles) == 0 {
+		return ""
+	}
+	for _, candidate := range []string{metaPref, cfgPref} {
+		if candidate != "" && slices.Contains(handles, candidate) {
+			return candidate
+		}
+	}
+	return handles[0]
+}
+
+// shouldPersistHandle reports whether the handle chosen by
+// choosePreferredHandle should be written to UserLoginMetadata.PreferredHandle.
+// Only the first-handle fallback (no user choice, no config fallback) is
+// persisted, so a user's choice is never clobbered and the config value is
+// never frozen into per-user metadata.
+func shouldPersistHandle(metaPref, cfgPref string) bool {
+	return metaPref == "" && cfgPref == ""
+}
+
 func (c *IMClient) Connect(ctx context.Context) {
 	c.startupTime = time.Now()
 	log := c.UserLogin.Log.With().Str("component", "imessage").Logger()
 	c.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnecting})
 
 	rustpushgo.InitLogger()
+
+	// A rebuilt client (LoadUserLogin on an already-loaded login) first tears
+	// down the client it replaced. Done here, not in LoadUserLogin, because
+	// Disconnect can block for up to clientStopTimeout and LoadUserLogin runs
+	// under bridgev2's global cache lock.
+	c.disconnectPredecessor(log)
 
 	// Validate that the software keystore still has the signing keys referenced
 	// by the saved user state.  If the keystore file was deleted/reset while the
@@ -1110,6 +1157,10 @@ func (c *IMClient) Connect(ctx context.Context) {
 		})
 		return
 	}
+
+	// Open the APNs connection: first needed by the token provider restore
+	// and rustpushgo.NewClient below.
+	c.openConnection(log)
 
 	// Restore token provider from persisted credentials if not already set
 	if c.tokenProvider == nil || *c.tokenProvider == nil {
@@ -1194,42 +1245,42 @@ func (c *IMClient) Connect(ctx context.Context) {
 	// (unused) so re-enabling is a one-line change if we ever find a safe
 	// device_name / services combination that doesn't disturb FT.
 
-	// Get our handle (precedence: config > login metadata > first handle)
+	// Get our handle (precedence: login metadata > config > first handle).
+	// The per-user choice (login flow / `set-identity`) wins; the global
+	// network.preferred_handle is only a fallback. Each candidate is used only
+	// if it is one of this login's registered handles.
 	handles := client.GetHandles()
-	var handle string
+	var metaPref string
+	if meta, ok := c.UserLogin.Metadata.(*UserLoginMetadata); ok {
+		metaPref = meta.PreferredHandle
+	}
+	cfgPref := c.Main.Config.PreferredHandle
+	handle := choosePreferredHandle(metaPref, cfgPref, handles)
 	if len(handles) > 0 {
-		handle = handles[0]
-		preferred := c.Main.Config.PreferredHandle
-		if preferred == "" {
-			if meta, ok := c.UserLogin.Metadata.(*UserLoginMetadata); ok {
-				preferred = meta.PreferredHandle
-			}
+		if metaPref != "" && handle != metaPref {
+			log.Warn().Str("preferred", metaPref).Str("using", handle).Strs("available", handles).
+				Msg("Per-user preferred handle not found among registered handles, falling back")
 		}
-		if preferred != "" {
-			found := false
-			for _, h := range handles {
-				if h == preferred {
-					handle = h
-					found = true
-					break
-				}
-			}
-			if !found {
-				log.Warn().Str("preferred", preferred).Strs("available", handles).
-					Msg("Preferred handle not found among registered handles, using first available")
-			}
-		} else {
+		if metaPref == "" && cfgPref != "" && handle != cfgPref {
+			log.Warn().Str("preferred", cfgPref).Str("using", handle).Strs("available", handles).
+				Msg("Configured preferred_handle not found among registered handles, using first available")
+		}
+		if metaPref == "" && cfgPref == "" {
 			log.Warn().Strs("available", handles).
-				Msg("No preferred_handle configured — using first available. Run the install script to select one.")
+				Msg("No preferred handle set — using first available. Use the `set-identity` bot command to select one.")
 		}
 	}
 	c.setIdentity(handle, handles)
 
-	// Persist the selected handle to metadata so it's stable across restarts.
-	if c.getHandle() != "" {
-		if meta, ok := c.UserLogin.Metadata.(*UserLoginMetadata); ok && meta.PreferredHandle != c.getHandle() {
+	// Persist the first-handle fallback to metadata so it stays stable across
+	// restarts. Only done when neither the user nor the config named a handle:
+	// a user's choice is never overwritten (it may just be missing from
+	// Apple's handle list right now), and the config fallback is never copied
+	// in (so later config changes still reach this login).
+	if c.getHandle() != "" && shouldPersistHandle(metaPref, cfgPref) {
+		if meta, ok := c.UserLogin.Metadata.(*UserLoginMetadata); ok {
 			meta.PreferredHandle = c.getHandle()
-			log.Info().Str("handle", c.getHandle()).Msg("Persisted selected handle to metadata")
+			log.Info().Str("handle", c.getHandle()).Msg("Persisted first-handle fallback to metadata")
 		}
 	}
 
@@ -1471,38 +1522,27 @@ func (c *IMClient) Connect(ctx context.Context) {
 	go c.periodicStatusSharingReinvite(log)
 	go c.startSharedStreamsWatcher(log)
 
-	// Ensure shared-profile schema and hydrate the in-memory cache from the
-	// DB. Runs on every bridge start so existing installs pick up the table
-	// without needing a fresh login or reconfiguration.
-	if err := c.ensureSharedProfileSchema(context.Background()); err != nil {
-		log.Warn().Err(err).Msg("Failed to ensure shared_profiles schema")
-	} else {
-		c.loadSharedProfilesIntoCache(context.Background(), log)
-		// Independent of CardDAV: push cached state to ghosts immediately
-		// and re-fetch each row from CloudKit. Decoupled from
-		// setContactsReady so a slow MobileMe-delegate retry doesn't gate
-		// the share-profile path (it only depends on ProfilesClient /
-		// keychain init, not on contacts).
-		go c.refreshSharedProfilesOnConnect(log)
-	}
+	// Hydrate the shared-profile cache from the DB. The connector's tables
+	// are created by the versioned migrations in IMConnector.Start.
+	c.loadSharedProfilesIntoCache(context.Background(), log)
+	// Independent of CardDAV: push cached state to ghosts immediately and
+	// re-fetch each row from CloudKit. Decoupled from setContactsReady so a
+	// slow MobileMe-delegate retry doesn't gate the share-profile path (it
+	// only depends on ProfilesClient / keychain init, not on contacts).
+	go c.refreshSharedProfilesOnConnect(log)
 
-	// Ensure Layer-2 MMCS attachment retry schema and spawn the background
-	// worker. The worker is cheap when the queue is empty (one DB SELECT per
-	// tick) so running it unconditionally matches the shared_profiles pattern.
+	// Spawn the Layer-2 MMCS attachment retry worker. The worker is cheap when
+	// the queue is empty (one DB SELECT per tick) so it runs unconditionally.
 	// sync.Once guards against Connect being re-invoked (reconnect, relogin,
 	// session restore) — two retrier goroutines on the same table would race
 	// on GetDue and emit duplicate edits for the same attachment.
 	if c.pendingAttachments != nil {
-		if err := c.pendingAttachments.ensureSchema(context.Background()); err != nil {
-			log.Warn().Err(err).Msg("Failed to ensure pending_attachment_retry schema")
-		} else {
-			c.retrierOnce.Do(func() {
-				go (&attachmentRetrier{Client: c}).Run(c.stopChan)
-			})
-		}
+		c.retrierOnce.Do(func() {
+			go (&attachmentRetrier{Client: c}).Run(c.stopChan)
+		})
 	}
 
-	// Ensure CloudKit backfill schema/storage is available.
+	// Ensure CloudKit backfill storage is available.
 	cloudStoreReady := true
 	if err = c.ensureCloudSyncStore(context.Background()); err != nil {
 		cloudStoreReady = false
@@ -1532,10 +1572,10 @@ func (c *IMClient) Connect(ctx context.Context) {
 
 	go c.maybeSendManagementRoomWelcome(context.Background(), log)
 
-	// Set up contact source: external CardDAV (per-user or global) > local macOS > iCloud CardDAV
+	// Set up contact source: per-user external CardDAV > local macOS > iCloud CardDAV
 	cardDAVCfg := c.externalCardDAVConfig()
 	if cardDAVCfg.IsConfigured() {
-		extContacts := newExternalCardDAVClient(cardDAVCfg, log)
+		extContacts := newExternalCardDAVClient(cardDAVCfg, &c.deadContactPhotos, log)
 		if extContacts != nil {
 			c.contacts = extContacts
 			log.Info().Str("email", cardDAVCfg.Email).Msg("Using external CardDAV for contacts")
@@ -1561,7 +1601,7 @@ func (c *IMClient) Connect(ctx context.Context) {
 			log.Warn().Msg("Local macOS contacts unavailable — contact names will not be resolved")
 		}
 	} else {
-		cloudContacts := newCloudContactsClient(c.client, log)
+		cloudContacts := newCloudContactsClient(c.client, &c.deadContactPhotos, log)
 		if cloudContacts != nil {
 			c.contacts = cloudContacts
 			log.Info().Str("url", cloudContacts.baseURL).Msg("Cloud contacts available (iCloud CardDAV)")
@@ -1677,9 +1717,46 @@ Run ` + "`help`" + ` any time for the full command list.
 // clientStopTimeout bounds client.Stop() during Disconnect (upstream 298fb05b).
 const clientStopTimeout = 10 * time.Second
 
+// disconnectPredecessor fully disconnects the client this one replaced, if
+// it is still live, BEFORE this client opens its own APNs connection on the
+// same device token. bridgev2's recreateClient does not disconnect the old
+// client itself (its callers normally do, which makes this a no-op), and a
+// lingering old connection makes the new one a duplicate that Apple drops
+// ("early eof"), which rustpush's no-backoff reconnect loop turns into the
+// self-sustaining receive-stall storm.
+func (c *IMClient) disconnectPredecessor(log zerolog.Logger) {
+	prev := c.predecessor
+	c.predecessor = nil
+	if prev == nil || prev == c || prev.client == nil {
+		return
+	}
+	log.Info().Msg("Disconnecting the replaced client before reconnecting (avoids a duplicate APNs connection on the same device token)")
+	prev.Disconnect()
+}
+
+// openConnection opens the APNs connection from the persisted APS state
+// unless the client already has one (a fresh login hands over the connection
+// its login flow opened). rustpushgo.Connect waits for the first connection
+// attempt, so it belongs here rather than in LoadUserLogin.
+func (c *IMClient) openConnection(log zerolog.Logger) {
+	c.disconnectMu.Lock()
+	haveConnection := c.connection != nil
+	c.disconnectMu.Unlock()
+	if haveConnection {
+		return
+	}
+	meta := c.UserLogin.Metadata.(*UserLoginMetadata)
+	log.Debug().Msg("Opening APNs connection")
+	conn := rustpushgo.Connect(c.config, rustpushgo.NewWrappedApsState(&meta.APSState))
+	// Disconnect reads c.connection under this lock.
+	c.disconnectMu.Lock()
+	c.connection = conn
+	c.disconnectMu.Unlock()
+}
+
 func (c *IMClient) Disconnect() {
-	// bridgev2 serializes its own Disconnect calls, but LogoutRemote and
-	// LoadUserLogin (disconnect-before-rebuild) invoke this directly, so two
+	// bridgev2 serializes its own Disconnect calls, but LogoutRemote and a
+	// rebuilt client's Connect (disconnectPredecessor) invoke this directly, so two
 	// teardowns can overlap: double-close of stopChan, or one frame nil-ing
 	// c.client while the other's Stop() goroutine still reads it. Serialize
 	// here; the second caller no-ops on the already-nil'd fields
@@ -1739,15 +1816,59 @@ func (c *IMClient) IsLoggedIn() bool {
 }
 
 // LogoutRemote implements bridgev2.NetworkAPI. bridgev2 handles the rest of
-// the logout (login row, space, portal cleanup, bridge state); this only
-// tears down what lives outside the bridge DB for this login: the rustpush
-// connection and the on-disk session backup. Other users' logins and backups
-// are untouched.
+// the logout after this returns (the user_login row, space, portals per its
+// cleanup settings, bridge state). This removes everything the connector
+// stores itself for this login, in order:
+//
+//  1. Disconnect: stops the rustpush client and this login's background
+//     work first, so nothing writes rows back after they are deleted.
+//  2. Connector DB rows keyed by login_id: cloud_sync_state, cloud_chat,
+//     cloud_message, group_photo_cache, restore_override,
+//     cloud_attachment_cache, pending_attachment_retry, shared_profiles.
+//  3. kv_store keys scoped to this login: im.last_full_connect.<id>,
+//     gsa.pet_last_refresh.<id>, statuskit.last_post_invite_share.<id>, and
+//     every "<prefix><id>.*" key under loginScopedKVPrefixes.
+//  4. On-disk state: trustedpeers_<dsid>.plist and rustpush's per-login
+//     "<name>_<state key>.plist" files (see accountFilePaths).
+//
+// A failing step is logged and the remaining steps still run. Other logins'
+// rows, keys and files are untouched.
 func (c *IMClient) LogoutRemote(ctx context.Context) {
+	log := c.UserLogin.Log.With().Str("action", "logout cleanup").Logger()
+	ctx = log.WithContext(ctx)
+
+	log.Info().Msg("Logout: disconnecting")
 	c.Disconnect()
-	if meta, ok := c.UserLogin.Metadata.(*UserLoginMetadata); ok {
-		clearSessionBackupForAccount(c.UserLogin.Log, meta.AccountDSID, meta.IDSUsers)
+
+	c.deleteLoginStoreRows(ctx)
+
+	otherLogins, listErr := c.otherLoginIDs(ctx)
+	if listErr != nil {
+		// Without the other logins, KV prefix scans could over-match a login
+		// whose ID extends this one, and a state file could be shared with a
+		// login whose ID maps to the same state key: keep both rather than
+		// risk deleting another user's data.
+		log.Err(listErr).Msg("Logout: failed to list other logins; skipping KV and rustpush state file cleanup")
+	} else {
+		log.Info().Msg("Logout: deleting KV keys")
+		if n, err := c.deleteLoginKVKeys(ctx, otherLogins); err != nil {
+			log.Err(err).Msg("Logout: failed to delete KV keys")
+		} else {
+			log.Info().Int64("keys", n).Msg("Logout: deleted KV keys")
+		}
 	}
+
+	dsid := ""
+	if meta, ok := c.UserLogin.Metadata.(*UserLoginMetadata); ok {
+		dsid = meta.AccountDSID
+	}
+	loginID := c.UserLogin.ID
+	if listErr != nil {
+		loginID = "" // trust file only; see above
+	}
+	log.Info().Msg("Logout: removing account state files")
+	n := removeAccountFiles(log, dsid, loginID, otherLogins)
+	log.Info().Int("files", n).Msg("Logout: removed account state files")
 }
 
 func (c *IMClient) IsThisUser(_ context.Context, userID networkid.UserID) bool {
@@ -1799,7 +1920,12 @@ const lastFullConnectKVKeyPrefix = "im.last_full_connect."
 
 // lastFullConnectKVKey returns this login's full-connect cooldown KV key.
 func (c *IMClient) lastFullConnectKVKey() database.Key {
-	return database.Key(lastFullConnectKVKeyPrefix + string(c.UserLogin.ID))
+	return lastFullConnectKVKeyFor(c.UserLogin.ID)
+}
+
+// lastFullConnectKVKeyFor returns loginID's full-connect cooldown KV key.
+func lastFullConnectKVKeyFor(loginID networkid.UserLoginID) database.Key {
+	return database.Key(lastFullConnectKVKeyPrefix + string(loginID))
 }
 
 // Must exceed the wedge-rebuild cycle (≈10-min wedge threshold + 5-min reconnect
@@ -7667,7 +7793,7 @@ func (c *IMClient) cloudRowToBackfillMessages(ctx context.Context, row cloudMess
 	//     text, so don't drop those.
 	//   text==groupDisplayName: for older rows whose has_body defaulted to
 	//     TRUE, the rename-notification text exactly matches the group name.
-	// The startup DB cleanup (ensureSchema) hard-deletes matching rows so
+	// The startup DB cleanup (deleteLeakedSystemMessages) hard-deletes matching rows so
 	// this filter is a second line of defence for any that slipped through.
 	isSystemByHasBody := !row.HasBody && strings.TrimSpace(row.Text) == "" && row.AttachmentsJSON == "" && row.TapbackType == nil
 	isSystemByName := row.Text != "" && groupDisplayName != "" && row.Text == groupDisplayName && row.AttachmentsJSON == "" && row.TapbackType == nil
@@ -8086,7 +8212,7 @@ func (c *IMClient) downloadAndUploadAttachment(
 		origMime := mimeType
 		origSize := len(data)
 		log.Info().Str("guid", row.GUID).Str("mime", origMime).Int("bytes", origSize).
-		Msg("Starting video transcoding")
+			Msg("Starting video transcoding")
 		method := "remux"
 		converted, convertErr := ffmpeg.ConvertBytes(ctx, data, ".mp4", nil,
 			[]string{"-c", "copy", "-movflags", "+faststart"},
@@ -8095,7 +8221,7 @@ func (c *IMClient) downloadAndUploadAttachment(
 			// Remux failed — try full re-encode
 			method = "re-encode"
 			log.Info().Str("guid", row.GUID).Str("mime", origMime).Int("bytes", origSize).
-			Msg("Video remux failed, falling back to re-encode")
+				Msg("Video remux failed, falling back to re-encode")
 			converted, convertErr = ffmpeg.ConvertBytes(ctx, data, ".mp4", nil,
 				[]string{"-c:v", "libx264", "-preset", "fast", "-crf", "23",
 					"-c:a", "aac", "-movflags", "+faststart"},
@@ -8269,7 +8395,7 @@ func (c *IMClient) downloadAndUploadAttachment(
 		if c.videoTranscoding() && ffmpeg.Supported() {
 			origSize := len(avidData)
 			log.Info().Str("guid", row.GUID).Str("mime", avidMime).Int("bytes", origSize).
-			Msg("Starting Live Photo avid video transcoding")
+				Msg("Starting Live Photo avid video transcoding")
 			method := "remux"
 			converted, convertErr := ffmpeg.ConvertBytes(ctx, avidData, ".mp4", nil,
 				[]string{"-c", "copy", "-movflags", "+faststart"},
@@ -8277,7 +8403,7 @@ func (c *IMClient) downloadAndUploadAttachment(
 			if convertErr != nil {
 				method = "re-encode"
 				log.Info().Str("guid", row.GUID).Str("mime", avidMime).Int("bytes", origSize).
-				Msg("Live Photo remux failed, falling back to re-encode")
+					Msg("Live Photo remux failed, falling back to re-encode")
 				converted, convertErr = ffmpeg.ConvertBytes(ctx, avidData, ".mp4", nil,
 					[]string{"-c:v", "libx264", "-preset", "fast", "-crf", "23",
 						"-c:a", "aac", "-movflags", "+faststart"},
@@ -8736,7 +8862,12 @@ const petRefreshMinInterval = 5 * time.Minute
 const petRefreshKVKeyPrefix = "gsa.pet_last_refresh."
 
 func (c *IMClient) petRefreshKVKey() database.Key {
-	return database.Key(petRefreshKVKeyPrefix + string(c.UserLogin.ID))
+	return petRefreshKVKeyFor(c.UserLogin.ID)
+}
+
+// petRefreshKVKeyFor returns loginID's PET refresh throttle KV key.
+func petRefreshKVKeyFor(loginID networkid.UserLoginID) database.Key {
+	return database.Key(petRefreshKVKeyPrefix + string(loginID))
 }
 
 // safeRefreshPetTokenThrottled is safeRefreshPetToken with a persistent
@@ -8932,7 +9063,7 @@ func (c *IMClient) retryCloudContacts(log zerolog.Logger) {
 			log.Info().Msg("Retrying cloud contacts initialization...")
 			// Assign through a concrete-typed local: a nil *cloudContactsClient
 			// stored in the contactSource interface would be non-nil.
-			if cloudContacts := newCloudContactsClient(c.client, log); cloudContacts != nil {
+			if cloudContacts := newCloudContactsClient(c.client, &c.deadContactPhotos, log); cloudContacts != nil {
 				c.contacts = cloudContacts
 			}
 			if c.contacts != nil {
@@ -10895,7 +11026,7 @@ func convertAttachment(ctx context.Context, portal *bridgev2.Portal, intent brid
 		origMime := mimeType
 		origSize := len(inlineData)
 		log.Info().Str("file", fileName).Str("mime", origMime).Int("bytes", origSize).
-		Msg("Starting video transcoding")
+			Msg("Starting video transcoding")
 		method := "remux"
 		converted, convertErr := ffmpeg.ConvertBytes(ctx, inlineData, ".mp4", nil,
 			[]string{"-c", "copy", "-movflags", "+faststart"},
@@ -10904,7 +11035,7 @@ func convertAttachment(ctx context.Context, portal *bridgev2.Portal, intent brid
 			// Remux failed — try full re-encode
 			method = "re-encode"
 			log.Info().Str("file", fileName).Str("mime", origMime).Int("bytes", origSize).
-			Msg("Video remux failed, falling back to re-encode")
+				Msg("Video remux failed, falling back to re-encode")
 			converted, convertErr = ffmpeg.ConvertBytes(ctx, inlineData, ".mp4", nil,
 				[]string{"-c:v", "libx264", "-preset", "fast", "-crf", "23",
 					"-c:a", "aac", "-movflags", "+faststart"},

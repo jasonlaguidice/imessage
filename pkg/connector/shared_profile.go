@@ -1,5 +1,6 @@
 // mautrix-imessage - A Matrix-iMessage puppeting bridge.
 // Copyright (C) 2024 Ludvig Rhodin
+// Copyright (C) 2026 Jason LaGuidice
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as published by
@@ -89,6 +90,12 @@ func (s *sharedProfileStore) ensureSchema(ctx context.Context) error {
 	return nil
 }
 
+// deleteAllForLogin removes every shared_profiles row for this store's
+// login. Used on logout.
+func (s *sharedProfileStore) deleteAllForLogin(ctx context.Context) error {
+	return deleteLoginRows(ctx, s.db, s.loginID, []string{"shared_profiles"})
+}
+
 // sharedProfileRow is the on-disk representation; also used in-memory as the
 // cache value so we always have the fetch keys at hand for periodic re-sync.
 type sharedProfileRow struct {
@@ -165,7 +172,7 @@ func (s *sharedProfileStore) loadAll(ctx context.Context) ([]*sharedProfileRow, 
 
 // loadSharedProfilesIntoCache hydrates the in-memory cache from the DB so a
 // bridge restart doesn't lose cached names/photos until a fresh share message
-// arrives. Called once from Connect after ensureSharedProfileSchema.
+// arrives. Called once from Connect.
 // periodicSharedProfileSync handles pushing cached state (and any CloudKit
 // edits) to Matrix ghosts on its initial pre-ticker sync.
 func (c *IMClient) loadSharedProfilesIntoCache(ctx context.Context, log zerolog.Logger) {
@@ -183,16 +190,6 @@ func (c *IMClient) loadSharedProfilesIntoCache(ctx context.Context, log zerolog.
 	if len(rows) > 0 {
 		log.Info().Int("count", len(rows)).Msg("Loaded shared iMessage profiles from DB")
 	}
-}
-
-// ensureSharedProfileSchema runs the CREATE TABLE IF NOT EXISTS so existing
-// bridge instances pick up the feature on first run without requiring a
-// re-login or fresh database.
-func (c *IMClient) ensureSharedProfileSchema(ctx context.Context) error {
-	if c.sharedProfileStore == nil {
-		return nil
-	}
-	return c.sharedProfileStore.ensureSchema(ctx)
 }
 
 // handleSharedProfile processes an incoming ShareProfile or UpdateProfile
