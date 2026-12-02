@@ -118,7 +118,7 @@ jobs:
   # Full build – Rust + Go on macOS and Linux
   # ───────────────────────────────────────────────────────────────
   build-macos:
-    name: Build (macOS)
+    name: Build (macOS ${{ matrix.os }})
     # Manual-dispatch only. macOS runs on the Apple Silicon GitHub-hosted
     # runner; every push/PR doesn't need to burn a macOS slot since Linux
     # already catches the vast majority of breakage. Trigger this job
@@ -126,7 +126,14 @@ jobs:
     # parity coverage (e.g. after bumping third_party/rustpush-upstream.sha
     # or touching platform-gated code in pkg/rustpushgo or local_config).
     if: github.event_name == 'workflow_dispatch'
-    runs-on: macos-14          # Apple Silicon (ARM64)
+    # macos-14 was retired by GitHub on 2026-11-02. Both labels below are
+    # Apple Silicon (arm64); macos-15 is the conservative baseline and
+    # macos-26 (Tahoe) matches what current Macs ship with.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -142,7 +149,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          brew install libolm protobuf
+          brew install libolm protobuf libheif
 
       - name: Cache Cargo registry + build
         uses: actions/cache@v4
@@ -151,8 +158,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             pkg/rustpushgo/target
-          key: cargo-macos-arm64-${{ hashFiles('**/Cargo.lock', 'third_party/rustpush-upstream.sha') }}
-          restore-keys: cargo-macos-arm64-
+          key: cargo-${{ matrix.os }}-arm64-${{ hashFiles('**/Cargo.lock', 'third_party/rustpush-upstream.sha') }}
+          restore-keys: cargo-${{ matrix.os }}-arm64-
 
       - name: Verify pinned rustpush SHA file
         run: |
