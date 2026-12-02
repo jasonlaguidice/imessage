@@ -90,7 +90,6 @@ ifeq ($(UNAME_S),Darwin)
 	command -v go >/dev/null 2>&1    || missing="$$missing go"; \
 	command -v cargo >/dev/null 2>&1 || missing="$$missing rust"; \
 	command -v protoc >/dev/null 2>&1|| missing="$$missing protobuf"; \
-	[ -f /opt/homebrew/include/olm/olm.h ] || [ -f /usr/local/include/olm/olm.h ] || missing="$$missing libolm"; \
 	pkg-config --exists libheif 2>/dev/null || missing="$$missing libheif"; \
 	if [ -n "$$missing" ]; then \
 		echo "Installing dependencies:$$missing"; \
@@ -322,8 +321,10 @@ build: check-deps $(RUST_LIB) $(BINARY)
 $(BINARY): $(GO_SRC) $(shell find . -name '*.m' -o -name '*.h' 2>/dev/null | grep -v target) go.mod go.sum $(RUST_LIB) $(COMMIT_FILE)
 	@mkdir -p $(APP_BUNDLE)/Contents/MacOS
 	@cp Info.plist $(INFO_PLIST)
+	# -tags goolm: mautrix's pure-Go Olm. Homebrew no longer ships a libolm formula,
+	# so the cgo libolm backend cannot be installed on a clean Mac.
 	CGO_CFLAGS="$(CGO_CFLAGS)" CGO_LDFLAGS="$(CGO_LDFLAGS)" \
-		go build -ldflags '$(LDFLAGS)' -o $(BINARY) ./cmd/$(CMD_PKG)/
+		go build -tags goolm -ldflags '$(LDFLAGS)' -o $(BINARY) ./cmd/$(CMD_PKG)/
 else
 build: check-deps $(RUST_LIB) $(BINARY)
 	@echo "Built $(BINARY) ($(VERSION)-$(COMMIT))"

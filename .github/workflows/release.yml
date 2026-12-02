@@ -88,7 +88,7 @@ jobs:
           toolchain: "1.95"  # keep in sync with RUST_MIN_VERSION in the Makefile
 
       - name: Install dependencies
-        run: brew install libolm protobuf libheif
+        run: brew install protobuf libheif
 
       - name: Cache Cargo
         uses: actions/cache@v4

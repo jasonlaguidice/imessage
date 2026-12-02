@@ -149,7 +149,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          brew install libolm protobuf libheif
+          brew install protobuf libheif
 
       - name: Cache Cargo registry + build
         uses: actions/cache@v4
@@ -182,7 +182,7 @@ jobs:
         env:
           CGO_CFLAGS: -I/opt/homebrew/include
           CGO_LDFLAGS: -L/opt/homebrew/lib
-        run: go test -count=1 ./pkg/connector/...
+        run: go test -tags goolm -count=1 ./pkg/connector/...
 
   build-linux:
     name: Build (Linux)

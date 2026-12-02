@@ -105,7 +105,7 @@ On a Mac the bridge talks to Apple with the Mac's own hardware identity and Appl
 
 > Status: the macOS build is verified by CI only on manual dispatch (`Actions → CI → Run workflow`, `macos-15` and `macos-26`). Please report problems in the support room.
 
-**1. Prerequisites** (Homebrew): `brew install libolm libheif`. Optional: `ffmpeg` for `video_transcoding`.
+**1. Prerequisites** (Homebrew): `brew install libheif protobuf`. Optional: `ffmpeg` for `video_transcoding`. The macOS build uses mautrix's pure-Go Olm (`-tags goolm`), so there is no libolm to install (Homebrew dropped that formula).
 
 **2. Get the bridge.** Either download `matrix-rustpush-macos-arm64.tar.gz` from a [release](https://github.com/jasonlaguidice/imessage/releases) (when one includes it) and unpack it, or build it with `make build` (see [Development](#development)). A downloaded, unsigned app is quarantined by Gatekeeper; clear it once with:
 
