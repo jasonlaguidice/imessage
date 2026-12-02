@@ -2,7 +2,7 @@
 
 A Matrix-iMessage puppeting bridge. Built using [rustpush](https://github.com/OpenBubbles/rustpush) (direct Apple IDS/APNs connection) and the [mautrix-go bridgev2](https://github.com/mautrix/go) framework.
 
-**Platforms**: macOS 13+, Linux (via hardware key extracted once from a Mac).
+**Platforms**: Linux (via hardware key extracted once from a Mac) and macOS 13+ on Apple Silicon (runs natively, no key and no NAC relay; see [Running on macOS](#running-on-macos)).
 
 > Contact Key Verification must be disabled on your Apple ID for the bridge to function.
 
@@ -97,7 +97,37 @@ WantedBy=multi-user.target
 
 Apple session state is stored in `$XDG_DATA_HOME/mautrix-imessage` (default `~/.local/share/mautrix-imessage`) of the user running the bridge.
 
-On macOS, run `matrix-rustpush.app/Contents/MacOS/matrix-rustpush -c config.yaml`.
+On macOS, run `matrix-rustpush.app/Contents/MacOS/matrix-rustpush -c config.yaml`, or see [Running on macOS](#running-on-macos) to start it at login.
+
+## Running on macOS
+
+On a Mac the bridge talks to Apple with the Mac's own hardware identity and Apple's native validation, so you need **neither a hardware key nor the NAC relay**. (The relay in `tools/nac-relay` is only for a Linux bridge that borrows an Apple Silicon Mac.)
+
+> Status: the macOS build is verified by CI only on manual dispatch (`Actions → CI → Run workflow`, `macos-15` and `macos-26`). Please report problems in the support room.
+
+**1. Prerequisites** (Homebrew): `brew install libolm libheif`. Optional: `ffmpeg` for `video_transcoding`.
+
+**2. Get the bridge.** Either download `matrix-rustpush-macos-arm64.tar.gz` from a [release](https://github.com/jasonlaguidice/imessage/releases) (when one includes it) and unpack it, or build it with `make build` (see [Development](#development)). A downloaded, unsigned app is quarantined by Gatekeeper; clear it once with:
+
+```bash
+xattr -dr com.apple.quarantine matrix-rustpush.app
+```
+
+**3. Configure and register**, exactly as in [Installation](#installation) steps 2 and 3 (use the `matrix-rustpush.app/Contents/MacOS/matrix-rustpush` binary).
+
+**4. Log in** through the bridge bot and choose the **Apple ID** flow (see [Login](#login)).
+
+**5. Start at login** (optional). A LaunchAgent keeps the bridge running while you are logged in and restarts it if it exits:
+
+```bash
+scripts/macos-launchagent.sh install --config /path/to/config.yaml
+scripts/macos-launchagent.sh status
+scripts/macos-launchagent.sh uninstall
+```
+
+`install` finds the app bundle next to `scripts/` (override with `--binary`), runs the bridge with the config's directory as its working directory, and writes logs to `~/Library/Logs/matrix-rustpush/`. `print` renders the plist without installing it. Run it as your normal user, not root. The bridge only runs while you are logged in, and it will disconnect while the Mac sleeps; for an always-on bridge, turn off sleep in System Settings → Energy.
+
+Backfill from the Mac's local `chat.db` (`cloudkit_backfill: true` together with `backfill_source: chatdb`) needs Full Disk Access. That database belongs to the Mac's own user, not to a particular bridge login, so use it only when the bridge's user is the Mac's user; otherwise keep the default `cloudkit` source.
 
 ## Linux Hardware Key
 

@@ -1,8 +1,12 @@
 name: Release
 
-# Pushing a v* tag runs tests, builds the Linux binary and the macOS
-# extract-key helper, and publishes a GitHub Release. The Docker image for the
-# same tag is built by docker.yml.
+# Pushing a v* tag runs tests, builds the Linux binary, the macOS (arm64) bridge
+# and the macOS extract-key helper, and publishes a GitHub Release. The Docker
+# image for the same tag is built by docker.yml.
+#
+# The macOS bridge job is continue-on-error: a macOS-only build failure shows
+# red on the run but does not block the Linux release; the Release simply ships
+# without the macOS tarball.
 
 on:
   push:
@@ -63,6 +67,51 @@ jobs:
           path: matrix-rustpush-linux-amd64.tar.gz
           retention-days: 1
 
+  build-macos:
+    name: Build bridge (macOS arm64)
+    needs: build-linux  # don't spend macOS minutes if tests fail
+    runs-on: macos-15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95"  # keep in sync with RUST_MIN_VERSION in the Makefile
+
+      - name: Install dependencies
+        run: brew install libolm protobuf libheif
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            pkg/rustpushgo/target
+          key: cargo-release-macos-15-arm64-${{ hashFiles('**/Cargo.lock', 'third_party/rustpush-upstream.sha') }}
+          restore-keys: cargo-release-macos-15-arm64-
+
+      - name: Build
+        run: make build
+
+      - name: Create tarball
+        run: tar czf matrix-rustpush-macos-arm64.tar.gz matrix-rustpush.app scripts/macos-launchagent.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: matrix-rustpush-macos-arm64.tar.gz
+          retention-days: 1
+
   build-extract-key:
     name: Build extract-key (macOS)
     needs: build-linux  # don't spend macOS minutes if tests fail
@@ -85,7 +134,7 @@ jobs:
 
   release:
     name: Create Release
-    needs: [build-linux, build-extract-key]
+    needs: [build-linux, build-macos, build-extract-key]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -106,7 +155,7 @@ jobs:
             echo "## Changes"; echo
             git log --pretty=format:"- %s (%h)" "$PREV_TAG"..HEAD
             echo; echo; echo "## Checksums"; echo '```'
-            sha256sum artifacts/linux-amd64/*.tar.gz artifacts/extract-key-macos/extract-key
+            (cd artifacts && find . -type f | sort | xargs sha256sum)
             echo '```'
           } > changelog.md
 
@@ -117,4 +166,5 @@ jobs:
           generate_release_notes: true
           files: |
             artifacts/linux-amd64/matrix-rustpush-linux-amd64.tar.gz
+            artifacts/macos-arm64/matrix-rustpush-macos-arm64.tar.gz
             artifacts/extract-key-macos/extract-key
