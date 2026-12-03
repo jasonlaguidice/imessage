@@ -1,6 +1,6 @@
 APP_NAME    := matrix-rustpush
 CMD_PKG     := matrix-rustpush
-VERSION     := 0.1.0
+VERSION     := 0.0.4
 COMMIT      := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILD_TIME  := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 UNAME_S     := $(shell uname -s)
@@ -28,7 +28,7 @@ RUSTPUSH_PIN      := $(shell cat $(RUSTPUSH_PIN_FILE) 2>/dev/null)
 # in ad4265a. Keep the location in one variable so a future move is a one-line
 # edit; a stale path here used to silently no-op every patch guard below.
 APA_DIR := $(RUSTPUSH_DIR)/third_party/apple-private-apis
-RUSTPUSH_SRC:= $(shell find $(RUSTPUSH_DIR)/src $(APA_DIR) $(RUSTPUSH_DIR)/open-absinthe/src -name '*.rs' -o -name '*.s' 2>/dev/null) $(wildcard $(RUSTPUSH_DIR)/open-absinthe/build.rs)
+RUSTPUSH_SRC:= $(shell find $(RUSTPUSH_DIR)/src $(APA_DIR) $(RUSTPUSH_DIR)/open-absinthe/src -name '*.rs' -o -name '*.s' 2>/dev/null) $(wildcard $(RUSTPUSH_DIR)/open-absinthe/build.rs) $(wildcard rustpush/certs/legacy-fairplay/*)
 CARGO_FILES := $(shell find . -name 'Cargo.toml' -o -name 'Cargo.lock' 2>/dev/null | grep -v target)
 GO_SRC      := $(shell find pkg/ cmd/ -name '*.go' 2>/dev/null)
 
@@ -136,6 +136,12 @@ check-rust-toolchain:
 	@$(CHECK_RUST_TOOLCHAIN); echo "Rust $$rust_ver (>= $(RUST_MIN_VERSION)) OK"
 
 UPSTREAM_REPO := https://github.com/OpenBubbles/rustpush.git
+# FairPlay identity overlay: rustpush/certs/legacy-fairplay/{fairplay.crt,fairplay.pem}
+# replaces upstream's legacy pair (copied into every slot below). The current
+# files are the pair from github.com/Offline-DC/rustpush commit 130fce3f
+# (2026-11-19, see SOURCE.txt next to them), which the maintainer supplied after
+# reports that registration with the upstream legacy pair no longer works.
+# To go back to upstream's pair: delete those two files (and rerun make).
 FAIRPLAY_CERTS := 4056631661436364584235346952193 \
                   4056631661436364584235346952194 \
                   4056631661436364584235346952195 \
@@ -238,16 +244,27 @@ ensure-rustpush-source:
 			git -C third_party/rustpush-upstream submodule sync --recursive || exit 1; \
 			git -C third_party/rustpush-upstream submodule update --init --recursive || exit 1; \
 		fi; \
-		if [ ! -d third_party/rustpush-upstream/certs/fairplay ]; then \
-			echo "Generating FairPlay cert stubs..."; \
-			mkdir -p third_party/rustpush-upstream/certs/fairplay; \
-			for name in $(FAIRPLAY_CERTS); do \
-				cp third_party/rustpush-upstream/certs/legacy-fairplay/fairplay.crt \
-				   third_party/rustpush-upstream/certs/fairplay/$$name.crt; \
-				cp third_party/rustpush-upstream/certs/legacy-fairplay/fairplay.pem \
-				   third_party/rustpush-upstream/certs/fairplay/$$name.pem; \
-			done; \
+		# FairPlay identity that signs every IDS activation request. activation.rs\
+		# embeds the ten numbered slots below with include_bytes!, so they must be\
+		# present at build time. Source: our overlay in rustpush/certs/legacy-fairplay\
+		# when present (see the note at FAIRPLAY_CERTS), else upstream's legacy pair.\
+		# Refreshed on every run (only files whose content differs are rewritten), so\
+		# an existing checkout picks up a changed overlay.\
+		fp_src=third_party/rustpush-upstream/certs/legacy-fairplay; \
+		if [ -f rustpush/certs/legacy-fairplay/fairplay.crt ] && [ -f rustpush/certs/legacy-fairplay/fairplay.pem ]; then \
+			fp_src=rustpush/certs/legacy-fairplay; \
 		fi; \
+		mkdir -p third_party/rustpush-upstream/certs/fairplay; \
+		fp_changed=0; \
+		for name in $(FAIRPLAY_CERTS); do \
+			for ext in crt pem; do \
+				dst=third_party/rustpush-upstream/certs/fairplay/$$name.$$ext; \
+				if ! cmp -s $$fp_src/fairplay.$$ext $$dst; then \
+					cp $$fp_src/fairplay.$$ext $$dst; fp_changed=1; \
+				fi; \
+			done; \
+		done; \
+		if [ $$fp_changed = 1 ]; then echo "FairPlay cert slots written from $$fp_src"; fi; \
 		if [ -d rustpush/open-absinthe ] && [ -f rustpush/open-absinthe/Cargo.toml ]; then \
 			if ! diff -rq rustpush/open-absinthe third_party/rustpush-upstream/open-absinthe >/dev/null 2>&1; then \
 				echo "Overlaying our open-absinthe (native NAC wiring) onto $(RUSTPUSH_DIR)/open-absinthe..."; \

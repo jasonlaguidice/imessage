@@ -1,0 +1,3 @@
+Source: https://github.com/Offline-DC/rustpush/commit/130fce3fe7c68069cd3e1ceea4854b40960800eb
+Downloaded: 2026-11-19
+Contents: Apple FairPlay/APNs activation certificate chain and matching private key.
