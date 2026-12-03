@@ -28,8 +28,6 @@ data/
 
 # Tools not needed for the bridge build
 tools/
-scripts/
-!scripts/strip-bitcode.sh
 docs/
 dev/
 
