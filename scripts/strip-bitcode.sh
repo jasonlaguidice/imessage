@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 # strip-bitcode.sh — remove embedded LLVM bitcode from a Rust staticlib.
 #
-#   scripts/strip-bitcode.sh path/to/librustpushgo.a
+#   scripts/strip-bitcode.sh archive.a [archive.a ...]
+#
+# Pass EVERY copy Go can see, not just the one named by `#cgo LDFLAGS`: Go
+# walks each local `-L` directory recursively and validates every .a/.o/.dylib/
+# .so it finds, so cargo's own copies under pkg/rustpushgo/target/ (the
+# build also leaves `target/release/librustpushgo.a` and
+# `target/release/deps/librustpushgo-<hash>.a`) trip the check as well.
+# The Makefile and Dockerfile pass `find ... -name 'librustpushgo*.a'`.
 #
 # Why: rustc's precompiled standard library (core, alloc, std, compiler_builtins,
 # ...) is built with embedded bitcode, so every Rust `staticlib` contains object
@@ -20,8 +27,10 @@
 
 set -euo pipefail
 
-ar_file="${1:-}"
-[ -n "$ar_file" ] && [ -f "$ar_file" ] || { echo "usage: $0 <staticlib.a>" >&2; exit 2; }
+[ $# -ge 1 ] || { echo "usage: $0 <staticlib.a> [...]" >&2; exit 2; }
+for f in "$@"; do
+  [ -f "$f" ] || { echo "error: strip-bitcode: not a file: $f" >&2; exit 2; }
+done
 
 case "$(uname -s)" in
   Darwin)
@@ -47,11 +56,15 @@ warning: strip-bitcode: no llvm-objcopy found, leaving embedded bitcode in place
 EOF
       exit 0
     fi
-    "$objcopy" --remove-section=__LLVM,__bitcode --remove-section=__LLVM,__cmdline "$ar_file"
+    for f in "$@"; do
+      "$objcopy" --remove-section=__LLVM,__bitcode --remove-section=__LLVM,__cmdline "$f"
+    done
     ;;
   *)
     command -v objcopy >/dev/null 2>&1 || { echo "error: strip-bitcode: objcopy not found (install binutils)" >&2; exit 1; }
-    objcopy --remove-section=.llvmbc --remove-section=.llvmcmd "$ar_file"
+    for f in "$@"; do
+      objcopy --remove-section=.llvmbc --remove-section=.llvmcmd "$f"
+    done
     ;;
 esac
-echo "strip-bitcode: $ar_file done"
+echo "strip-bitcode: $# archive(s) done"

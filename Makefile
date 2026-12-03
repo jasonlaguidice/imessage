@@ -330,7 +330,7 @@ build: check-deps $(RUST_LIB) $(BINARY)
 $(BINARY): $(GO_SRC) $(shell find . -name '*.m' -o -name '*.h' 2>/dev/null | grep -v target) go.mod go.sum $(RUST_LIB) $(COMMIT_FILE)
 	@mkdir -p $(APP_BUNDLE)/Contents/MacOS
 	@cp Info.plist $(INFO_PLIST)
-	@scripts/strip-bitcode.sh $(RUST_LIB)
+	@scripts/strip-bitcode.sh $(RUST_LIB) $$(find pkg/rustpushgo/target -name 'librustpushgo*.a' 2>/dev/null)
 	# -tags goolm: mautrix's pure-Go Olm. Homebrew no longer ships a libolm formula,
 	# so the cgo libolm backend cannot be installed on a clean Mac.
 	CGO_CFLAGS="$(CGO_CFLAGS)" CGO_LDFLAGS="$(CGO_LDFLAGS)" \
@@ -340,7 +340,7 @@ build: check-deps $(RUST_LIB) $(BINARY)
 	@echo "Built $(BINARY) ($(VERSION)-$(COMMIT))"
 
 $(BINARY): $(GO_SRC) go.mod go.sum $(RUST_LIB) $(COMMIT_FILE)
-	@scripts/strip-bitcode.sh $(RUST_LIB)
+	@scripts/strip-bitcode.sh $(RUST_LIB) $$(find pkg/rustpushgo/target -name 'librustpushgo*.a' 2>/dev/null)
 	CGO_CFLAGS="$(CGO_CFLAGS)" CGO_LDFLAGS="$(CGO_LDFLAGS)" \
 		go build -ldflags '$(LDFLAGS)' -o $(BINARY) ./cmd/$(CMD_PKG)/
 endif
