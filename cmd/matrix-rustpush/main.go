@@ -33,7 +33,7 @@ var m = mxmain.BridgeMain{
 	Name:        "mautrix-imessage",
 	URL:         "https://github.com/lrhodin/imessage",
 	Description: "A Matrix-iMessage puppeting bridge (bridgev2).",
-	Version:     "0.1.0",
+	Version:     "0.0.4",
 
 	Connector: &connector.IMConnector{},
 }
