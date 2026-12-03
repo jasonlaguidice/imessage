@@ -58,6 +58,12 @@ RUN cd pkg/rustpushgo && \
     cargo build --release --features hardware-key && \
     cp target/release/librustpushgo.a /build/librustpushgo.a
 
+# Go 1.27.4 / 1.26.11 reject Rust staticlibs that carry std's embedded bitcode
+# (golang/go#83126). Strip it; remove with scripts/strip-bitcode.sh once the
+# fixed Go is the minimum.
+COPY scripts/strip-bitcode.sh /build/scripts/strip-bitcode.sh
+RUN /build/scripts/strip-bitcode.sh /build/librustpushgo.a
+
 # ── Go build layers ───────────────────────────────────────────────────────────
 # Download modules first so this layer is cached by go.mod/go.sum.
 COPY go.mod go.sum ./

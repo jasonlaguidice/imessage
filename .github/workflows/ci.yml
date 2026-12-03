@@ -137,15 +137,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Newest stable Go on purpose: Go 1.27.4 / 1.26.11 reject Rust staticlibs
+      # (golang/go#83126) and users build with whatever Go Homebrew ships, so
+      # this job should see that toolchain, not just the one go.mod names.
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
-          check-latest: true
+          go-version: stable
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95"  # keep in sync with RUST_MIN_VERSION in the Makefile
+          components: llvm-tools  # scripts/strip-bitcode.sh uses its llvm-objcopy
 
       - name: Install dependencies
         run: |

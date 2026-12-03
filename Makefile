@@ -289,6 +289,15 @@ ensure-rustpush-source:
 	  's/let Some\(referenced_channel\) = state\.keys\.get_mut\(&base64_encode\(&channel\.id\)\) else \{ panic!\("Channel not found!"\) \};/let Some(referenced_channel) = state.keys.get_mut(&base64_encode(&channel.id)) else { warn!("StatusKit: presence msg arrived before keysharing for channel={} — dropping", encode_hex(&channel.id)); return Ok(None); };/' \
 	  'presence msg arrived before keysharing'
 
+# Apple's GSA login endpoint (gsa.apple.com/grandslam/GsService2) has answered
+# HTTP 503 to every request whose X-Mme-Client-Info says "macOS;" since
+# 2026-11-20; "Mac OS X;" gets the normal response. Only the GSA client info
+# (get_gsa_config: akd, MobileSMS and AppleAccount contexts) needs the old token;
+# CloudKit, IDS and the other hosts keep the "macOS;" form.
+	@$(RP_PATCH) rp_patch "GSA client info uses 'Mac OS X;' token" $(RUSTPUSH_DIR)/src/lib.rs \
+	  's/(self\.get_adi_mme_info\("[^"]*", require_mac\))(,)/$$1.replacen("<macOS;", "<Mac OS X;", 1)$$2/' \
+	  'replacen\("<macOS;", "<Mac OS X;", 1\)'
+
 # `ensure-rustpush-source` is an order-only prereq (the `|` separator):
 # it runs before the recipe when needed, but its phony "always-dirty"
 # timestamp doesn't force $(RUST_LIB) to rebuild on every `make` invocation.
@@ -321,6 +330,7 @@ build: check-deps $(RUST_LIB) $(BINARY)
 $(BINARY): $(GO_SRC) $(shell find . -name '*.m' -o -name '*.h' 2>/dev/null | grep -v target) go.mod go.sum $(RUST_LIB) $(COMMIT_FILE)
 	@mkdir -p $(APP_BUNDLE)/Contents/MacOS
 	@cp Info.plist $(INFO_PLIST)
+	@scripts/strip-bitcode.sh $(RUST_LIB)
 	# -tags goolm: mautrix's pure-Go Olm. Homebrew no longer ships a libolm formula,
 	# so the cgo libolm backend cannot be installed on a clean Mac.
 	CGO_CFLAGS="$(CGO_CFLAGS)" CGO_LDFLAGS="$(CGO_LDFLAGS)" \
@@ -330,6 +340,7 @@ build: check-deps $(RUST_LIB) $(BINARY)
 	@echo "Built $(BINARY) ($(VERSION)-$(COMMIT))"
 
 $(BINARY): $(GO_SRC) go.mod go.sum $(RUST_LIB) $(COMMIT_FILE)
+	@scripts/strip-bitcode.sh $(RUST_LIB)
 	CGO_CFLAGS="$(CGO_CFLAGS)" CGO_LDFLAGS="$(CGO_LDFLAGS)" \
 		go build -ldflags '$(LDFLAGS)' -o $(BINARY) ./cmd/$(CMD_PKG)/
 endif

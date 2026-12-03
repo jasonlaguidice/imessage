@@ -105,7 +105,7 @@ On a Mac the bridge talks to Apple with the Mac's own hardware identity and Appl
 
 > Status: the macOS build is verified by CI only on manual dispatch (`Actions → CI → Run workflow`, `macos-15` and `macos-26`). Please report problems in the support room.
 
-**1. Prerequisites** (Homebrew): `brew install libheif protobuf`. Optional: `ffmpeg` for `video_transcoding`. The macOS build uses mautrix's pure-Go Olm (`-tags goolm`), so there is no libolm to install (Homebrew dropped that formula).
+**1. Prerequisites**: `brew install libheif protobuf`, and `rustup component add llvm-tools` (see [Go toolchain note](#go-toolchain-note)). Optional: `ffmpeg` for `video_transcoding`. The macOS build uses mautrix's pure-Go Olm (`-tags goolm`), so there is no libolm to install (Homebrew dropped that formula).
 
 **2. Get the bridge.** Either download `matrix-rustpush-macos-arm64.tar.gz` from a [release](https://github.com/jasonlaguidice/imessage/releases) (when one includes it) and unpack it, or build it with `make build` (see [Development](#development)). A downloaded, unsigned app is quarantined by Gatekeeper; clear it once with:
 
@@ -242,6 +242,14 @@ make clean
 | `tools/` | Key extraction and NAC relay apps |
 | `scripts/` | Build helpers: `patch_bindings.py` (`make bindings`), `bootstrap-linux.sh` (`make check-deps`) |
 | `cmd/matrix-rustpush/` | Bridge entrypoint |
+
+### Go toolchain note
+
+Go 1.27.4 and 1.26.11 reject every Rust static library with `disallowed LTO section __LLVM,__bitcode in #cgo LDFLAGS: .../librustpushgo.a` (golang/go#83126; fixed upstream, not yet released). `make build` works around it by stripping the embedded bitcode with `scripts/strip-bitcode.sh` (`objcopy` on Linux, `llvm-objcopy` on macOS: `rustup component add llvm-tools`). Without that tool, build with a Go release that predates the check instead: `GOTOOLCHAIN=go1.26.10 make build`. If you already have a `librustpushgo.a` from a failed build, just run `make build` again; the strip is repeated on every build.
+
+### Linux: anisette server
+
+On Linux the bridge fetches Apple "anisette" data from a remote server. New installs provision on `https://new.ani.sidestore.io`; an installation that already has an identity keeps the server that provisioned it (recorded in the `anisette_server` file next to `state.plist`, in `anisette_<device id>/` under `$XDG_DATA_HOME/mautrix-imessage`). Set `IMESSAGE_ANISETTE_URL` to use a different anisette v3 server; on an installation that already has an identity this re-provisions it, and Apple will ask for 2FA again.
 
 ## Support
 
