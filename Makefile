@@ -142,6 +142,12 @@ UPSTREAM_REPO := https://github.com/OpenBubbles/rustpush.git
 # (2026-11-19, see SOURCE.txt next to them), which the maintainer supplied after
 # reports that registration with the upstream legacy pair no longer works.
 # To go back to upstream's pair: delete those two files (and rerun make).
+# activation.rs embeds the ten slots with include_bytes!, so they must exist at
+# build time. ensure-rustpush-source refreshes them on every run (only files whose
+# content differs are rewritten), so an existing checkout picks up a changed
+# overlay. NOTE: never put '#' comments inside that backslash-continued recipe:
+# the macOS runners' make joins it into one shell line, the comment swallows the
+# rest and sh fails with "unexpected end of file" (broke the first Mac CI run).
 FAIRPLAY_CERTS := 4056631661436364584235346952193 \
                   4056631661436364584235346952194 \
                   4056631661436364584235346952195 \
@@ -244,12 +250,6 @@ ensure-rustpush-source:
 			git -C third_party/rustpush-upstream submodule sync --recursive || exit 1; \
 			git -C third_party/rustpush-upstream submodule update --init --recursive || exit 1; \
 		fi; \
-		# FairPlay identity that signs every IDS activation request. activation.rs\
-		# embeds the ten numbered slots below with include_bytes!, so they must be\
-		# present at build time. Source: our overlay in rustpush/certs/legacy-fairplay\
-		# when present (see the note at FAIRPLAY_CERTS), else upstream's legacy pair.\
-		# Refreshed on every run (only files whose content differs are rewritten), so\
-		# an existing checkout picks up a changed overlay.\
 		fp_src=third_party/rustpush-upstream/certs/legacy-fairplay; \
 		if [ -f rustpush/certs/legacy-fairplay/fairplay.crt ] && [ -f rustpush/certs/legacy-fairplay/fairplay.pem ]; then \
 			fp_src=rustpush/certs/legacy-fairplay; \
